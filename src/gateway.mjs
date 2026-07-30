@@ -3,7 +3,8 @@
 
 import { createServer } from 'node:http'
 import { readFileSync, existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { resolve, dirname, isAbsolute, join } from 'node:path'
+import { normalizeChatCompletion, normalizeChatCompletionChunk, textFromContent } from './normalizer.mjs'
 
 // ——— Config ——————————————————————————————————————————————————————————
 
@@ -21,6 +22,59 @@ if (!existsSync(resolvedPath)) {
 }
 
 const config = JSON.parse(readFileSync(resolvedPath, 'utf8'))
+const configDirectory = dirname(resolvedPath)
+
+function resolveSourcePath(value, fallback) {
+  const path = value ?? fallback
+  return isAbsolute(path) ? path : resolve(configDirectory, path)
+}
+
+function readOptionalJson(path, label) {
+  if (!existsSync(path)) return null
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    console.error(`[WARN] Could not read ${label}: ${error.message}`)
+    return null
+  }
+}
+
+const piConfigDirectory = join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.screenpipe', 'pi-config')
+const localSources = config.localSources ?? {}
+const modelsFile = resolveSourcePath(
+  process.env.SCREENPIPE_MODELS_FILE ?? localSources.modelsFile,
+  join(piConfigDirectory, 'models.json'),
+)
+const authFile = resolveSourcePath(
+  process.env.SCREENPIPE_AUTH_FILE ?? localSources.authFile,
+  join(piConfigDirectory, 'auth.json'),
+)
+const discoveredProvider = readOptionalJson(modelsFile, 'ScreenPipe models file')?.providers?.screenpipe
+
+function getDiscoveredModels(provider) {
+  if (!Array.isArray(provider?.models)) return {}
+  return Object.fromEntries(provider.models
+    .filter((model) => typeof model?.id === 'string' && model.id.length > 0)
+    .map((model) => [model.id, {
+      upstream: model.id,
+      ...(typeof model.name === 'string' && model.name.length > 0 ? { displayName: model.name } : {}),
+    }]))
+}
+
+function isConfiguredToken(token) {
+  return typeof token === 'string' && token.length > 0 && token !== 'YOUR_SCREENPIPE_TOKEN_HERE'
+}
+
+function getAuthToken() {
+  const environmentToken = process.env.SCREENPIPE_TOKEN
+  if (isConfiguredToken(environmentToken)) return environmentToken
+
+  const configuredToken = config.upstream?.authToken
+  if (isConfiguredToken(configuredToken)) return configuredToken
+
+  const fileToken = readOptionalJson(authFile, 'ScreenPipe auth file')?.screenpipe
+  return isConfiguredToken(fileToken) ? fileToken : ''
+}
 
 const PORT = Number(process.env.SCREENPIPE_PORT ?? config.port ?? 18080)
 
@@ -30,21 +84,36 @@ if (!Number.isFinite(PORT) || PORT < 1 || PORT > 65535) {
   process.exit(1)
 }
 
-const UPSTREAM_BASE = process.env.SCREENPIPE_UPSTREAM ?? config.upstream?.baseUrl ?? 'https://screenpi.pe/api'
-const AUTH_TOKEN = process.env.SCREENPIPE_TOKEN ?? config.upstream?.authToken ?? ''
+const UPSTREAM_BASE = process.env.SCREENPIPE_UPSTREAM ?? config.upstream?.baseUrl ?? discoveredProvider?.baseUrl ?? 'https://screenpi.pe/api'
 const AUTH_HEADER = config.upstream?.authHeader ?? 'Authorization'
 const AUTH_PREFIX = config.upstream?.authPrefix ?? 'Bearer '
 // [S7] — timeout: 0 causes instant abort → enforce positive value
 const REQUEST_TIMEOUT = config.timeout > 0 ? config.timeout : 120_000
 const LOG_LEVEL = config.logLevel ?? 'info'
 const REQUEST_TRANSFORM = config.requestTransform ?? 'passthrough'
-const MODELS = config.models ?? {}
+const ALLOWED_MODEL_IDS = [
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'claude-opus-5',
+  'claude-fable-5',
+  'claude-sonnet-5',
+]
+const configuredModels = config.models ?? {}
+const discoveredModels = getDiscoveredModels(discoveredProvider)
+const MODELS = Object.fromEntries(ALLOWED_MODEL_IDS.map((id) => {
+  const discovered = discoveredModels[id]
+  const configured = configuredModels[id]
+  return [id, { ...discovered, ...configured, upstream: configured?.upstream ?? discovered?.upstream ?? id }]
+}))
+const MIN_COMPLETION_TOKENS = Number.isInteger(config.minCompletionTokens) && config.minCompletionTokens > 0
+  ? config.minCompletionTokens
+  : 512
 
 // [S3] — body size limit constant (10 MB)
 const MAX_BODY_SIZE = 10_485_760
 
-if (!AUTH_TOKEN || AUTH_TOKEN === 'YOUR_SCREENPIPE_TOKEN_HERE') {
-  console.error('[FATAL] No auth token configured. Set upstream.authToken in config.json or SCREENPIPE_TOKEN env var.')
+if (!getAuthToken()) {
+  console.error('[FATAL] No auth token configured. Set SCREENPIPE_TOKEN, upstream.authToken, or configure a ScreenPipe auth file.')
   process.exit(1)
 }
 
@@ -146,27 +215,38 @@ function isKnownModel(model) {
 // ——— Request transform ———————————————————————————————————————————————
 
 function transformRequest(body, upstreamModel) {
-  if (REQUEST_TRANSFORM === 'passthrough') {
-    const parsed = JSON.parse(body)
-    parsed.model = upstreamModel
-    return JSON.stringify(parsed)
-  }
-  // Future: add 'screenpipe-v1' or other transform modes here
   const parsed = JSON.parse(body)
   parsed.model = upstreamModel
+  // ScreenPipe can consume the whole small completion budget in reasoning and
+  // return HTTP 200 with an empty assistant delta. Keep a documented minimum.
+  const requestedLimit = parsed.max_completion_tokens ?? parsed.max_tokens
+  const effectiveLimit = Math.max(
+    Number.isFinite(requestedLimit) ? requestedLimit : 0,
+    MIN_COMPLETION_TOKENS,
+  )
+  delete parsed.max_tokens
+  parsed.max_completion_tokens = effectiveLimit
   return JSON.stringify(parsed)
 }
 
 // ——— Upstream communication ——————————————————————————————————————————
 
 function buildUpstreamHeaders(extraHeaders) {
+  const authToken = getAuthToken()
   const headers = {
     'content-type': 'application/json',
     'user-agent': 'screenpipe-gateway/0.1.0',
     ...(extraHeaders || {}),
   }
-  headers[AUTH_HEADER.toLowerCase()] = AUTH_PREFIX + AUTH_TOKEN
+  headers[AUTH_HEADER.toLowerCase()] = AUTH_PREFIX + authToken
   return headers
+}
+
+function buildChatCompletionsUrl(baseUrl) {
+  const url = new URL(baseUrl)
+  const basePath = url.pathname.replace(/\/+$/, '')
+  url.pathname = `${basePath.endsWith('/v1') ? basePath : `${basePath}/v1`}/chat/completions`
+  return url.toString()
 }
 
 async function forwardChatCompletion(req, res, bodyText) {
@@ -195,7 +275,13 @@ async function forwardChatCompletion(req, res, bodyText) {
     return
   }
 
-  const upstreamUrl = UPSTREAM_BASE.replace(/\/$/, '') + '/v1/chat/completions'
+  let upstreamUrl
+  try {
+    upstreamUrl = buildChatCompletionsUrl(UPSTREAM_BASE)
+  } catch {
+    sendError(res, 500, 'Invalid upstream base URL')
+    return
+  }
   const headers = buildUpstreamHeaders()
 
   log('info', '→ upstream', {
@@ -283,7 +369,8 @@ function mapUpstreamStatus(status) {
 }
 
 // ——— Stream passthrough ——————————————————————————————————————————————
-// Default mode: upstream already sends OpenAI-compatible SSE — pipe through.
+// Normalize the small set of OpenAI-compatible extensions that ScreenPipe may
+// emit (content blocks and reasoning arrays) while preserving tool call chunks.
 
 async function handleStreamPassthrough(req, res, upstreamResponse, requestedModel) {
   res.writeHead(200, {
@@ -305,6 +392,35 @@ async function handleStreamPassthrough(req, res, upstreamResponse, requestedMode
 
   const decoder = new TextDecoder()
   let totalBytes = 0
+  let pending = ''
+
+  function writeNormalizedEvent(rawEvent) {
+    const lines = rawEvent.split(/\r?\n/)
+    const dataLines = lines.filter((line) => line.startsWith('data:'))
+    if (dataLines.length !== 1) {
+      res.write(rawEvent + '\n\n')
+      return
+    }
+    const data = dataLines[0].slice(5).trimStart()
+    if (data === '[DONE]') {
+      res.write('data: [DONE]\n\n')
+      return
+    }
+    try {
+      const normalized = normalizeChatCompletionChunk(JSON.parse(data), requestedModel)
+      res.write(`data: ${JSON.stringify(normalized)}\n\n`)
+    } catch {
+      res.write(rawEvent + '\n\n')
+    }
+  }
+
+  function flushCompleteEvents() {
+    const events = pending.split(/\r?\n\r?\n/)
+    pending = events.pop()
+    for (const event of events) {
+      if (event) writeNormalizedEvent(event)
+    }
+  }
 
   req.on('close', () => {
     reader.cancel().catch(() => {})
@@ -317,7 +433,8 @@ async function handleStreamPassthrough(req, res, upstreamResponse, requestedMode
 
       const chunk = decoder.decode(value, { stream: true })
       totalBytes += value.byteLength
-      res.write(chunk)
+      pending += chunk
+      flushCompleteEvents()
     }
   } catch (error) {
     // [S1] — SSE injection fix: use JSON.stringify instead of template literal
@@ -326,6 +443,8 @@ async function handleStreamPassthrough(req, res, upstreamResponse, requestedMode
     res.write(`data: ${errPayload}\n\n`)
   }
 
+  pending += decoder.decode()
+  if (pending) writeNormalizedEvent(pending)
   log('info', 'stream complete', { model: requestedModel, bytes: totalBytes })
   res.end()
 }
@@ -357,11 +476,12 @@ async function handleNonStreamToStream(res, upstreamResponse, requestedModel) {
   let content = ''
   try {
     const parsed = JSON.parse(body)
-    content = parsed?.choices?.[0]?.message?.content
-      ?? parsed?.choices?.[0]?.delta?.content
-      ?? parsed?.content
-      ?? parsed?.text
-      ?? (typeof parsed === 'string' ? parsed : JSON.stringify(parsed))
+    content = textFromContent(parsed?.choices?.[0]?.message?.content)
+      || textFromContent(parsed?.choices?.[0]?.delta?.content)
+      || textFromContent(parsed?.content)
+      || textFromContent(parsed?.output?.[0]?.content)
+      || parsed?.text
+      || (typeof parsed === 'string' ? parsed : JSON.stringify(parsed))
   } catch {
     content = body
   }
@@ -412,30 +532,15 @@ async function handleNonStreamResponse(res, upstreamResponse, requestedModel) {
   try {
     const parsed = JSON.parse(body)
 
-    // If it already looks like an OpenAI response, pass through with model override
-    if (parsed.object === 'chat.completion' && Array.isArray(parsed.choices)) {
-      parsed.model = requestedModel
-      sendJson(res, 200, parsed)
+    const normalized = normalizeChatCompletion(parsed, requestedModel)
+    if (normalized.choices.length > 0) {
+      sendJson(res, 200, normalized)
       return
     }
 
-    // Otherwise wrap in OpenAI format
-    const content = parsed?.content
-      ?? parsed?.text
-      ?? parsed?.choices?.[0]?.message?.content
-      ?? (typeof parsed === 'string' ? parsed : JSON.stringify(parsed))
-
     sendJson(res, 200, {
-      id: generateId(),
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: requestedModel,
-      choices: [{
-        index: 0,
-        message: { role: 'assistant', content },
-        finish_reason: 'stop',
-      }],
-      usage: null,
+      id: generateId(), object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: requestedModel,
+      choices: [{ index: 0, message: { role: 'assistant', content: textFromContent(parsed?.content) || parsed?.text || JSON.stringify(parsed) }, finish_reason: 'stop' }], usage: null,
     })
   } catch {
     // Raw text response — wrap it
