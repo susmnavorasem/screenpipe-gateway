@@ -23,14 +23,25 @@ if (!existsSync(resolvedPath)) {
 const config = JSON.parse(readFileSync(resolvedPath, 'utf8'))
 
 const PORT = Number(process.env.SCREENPIPE_PORT ?? config.port ?? 18080)
+
+// [S8] — PORT NaN / out-of-range crash guard
+if (!Number.isFinite(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`[FATAL] Invalid PORT value: ${process.env.SCREENPIPE_PORT ?? config.port}. Must be 1-65535.`)
+  process.exit(1)
+}
+
 const UPSTREAM_BASE = process.env.SCREENPIPE_UPSTREAM ?? config.upstream?.baseUrl ?? 'https://screenpi.pe/api'
 const AUTH_TOKEN = process.env.SCREENPIPE_TOKEN ?? config.upstream?.authToken ?? ''
 const AUTH_HEADER = config.upstream?.authHeader ?? 'Authorization'
 const AUTH_PREFIX = config.upstream?.authPrefix ?? 'Bearer '
-const REQUEST_TIMEOUT = config.timeout ?? 120_000
+// [S7] — timeout: 0 causes instant abort → enforce positive value
+const REQUEST_TIMEOUT = config.timeout > 0 ? config.timeout : 120_000
 const LOG_LEVEL = config.logLevel ?? 'info'
 const REQUEST_TRANSFORM = config.requestTransform ?? 'passthrough'
 const MODELS = config.models ?? {}
+
+// [S3] — body size limit constant (10 MB)
+const MAX_BODY_SIZE = 10_485_760
 
 if (!AUTH_TOKEN || AUTH_TOKEN === 'YOUR_SCREENPIPE_TOKEN_HERE') {
   console.error('[FATAL] No auth token configured. Set upstream.authToken in config.json or SCREENPIPE_TOKEN env var.')
@@ -52,10 +63,20 @@ function log(level, msg, extra) {
 
 // ——— Helpers —————————————————————————————————————————————————————————
 
+// [S3] — readBody with MAX_BODY_SIZE enforcement
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
+    let totalSize = 0
+    req.on('data', (chunk) => {
+      totalSize += chunk.byteLength
+      if (totalSize > MAX_BODY_SIZE) {
+        req.destroy()
+        reject({ status: 413, message: `Request body exceeds maximum size of ${MAX_BODY_SIZE} bytes` })
+        return
+      }
+      chunks.push(chunk)
+    })
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
   })
@@ -253,8 +274,9 @@ async function forwardChatCompletion(req, res, bodyText) {
   await handleNonStreamResponse(res, upstreamResponse, requestedModel)
 }
 
+// [S6] — 403 kept as 403, only 401 maps to 401
 function mapUpstreamStatus(status) {
-  if (status === 401 || status === 403) return 401
+  if (status === 401) return 401
   if (status === 429) return 429
   if (status >= 500) return 502
   return status
@@ -274,7 +296,8 @@ async function handleStreamPassthrough(req, res, upstreamResponse, requestedMode
   const reader = upstreamResponse.body?.getReader()
   if (!reader) {
     log('error', 'Upstream returned no body for streaming', { model: requestedModel })
-    res.write('data: {"error":{"message":"No upstream body","type":"upstream_error"}}\n\n')
+    const errPayload = JSON.stringify({ error: { message: 'No upstream body', type: 'upstream_error' } })
+    res.write(`data: ${errPayload}\n\n`)
     res.write('data: [DONE]\n\n')
     res.end()
     return
@@ -297,8 +320,10 @@ async function handleStreamPassthrough(req, res, upstreamResponse, requestedMode
       res.write(chunk)
     }
   } catch (error) {
+    // [S1] — SSE injection fix: use JSON.stringify instead of template literal
     log('error', 'Stream read error', { model: requestedModel, error: error.message })
-    res.write(`data: {"error":{"message":"Stream interrupted: ${error.message}","type":"stream_error"}}\n\n`)
+    const errPayload = JSON.stringify({ error: { message: `Stream interrupted: ${error.message}`, type: 'stream_error' } })
+    res.write(`data: ${errPayload}\n\n`)
   }
 
   log('info', 'stream complete', { model: requestedModel, bytes: totalBytes })
@@ -341,25 +366,25 @@ async function handleNonStreamToStream(res, upstreamResponse, requestedModel) {
     content = body
   }
 
-  // Emit role chunk
+  // [S5] — Emit role chunk with finish_reason: null
   writeSse(res, {
     id,
     object: 'chat.completion.chunk',
     created,
     model: requestedModel,
-    choices: [{ index: 0, delta: { role: 'assistant' } }],
+    choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
   })
 
-  // Emit content chunk
+  // [S5] — Emit content chunk with finish_reason: null
   writeSse(res, {
     id,
     object: 'chat.completion.chunk',
     created,
     model: requestedModel,
-    choices: [{ index: 0, delta: { content } }],
+    choices: [{ index: 0, delta: { content }, finish_reason: null }],
   })
 
-  // Emit finish
+  // [S5] — Emit finish chunk with finish_reason: 'stop'
   writeSse(res, {
     id,
     object: 'chat.completion.chunk',
@@ -435,15 +460,19 @@ function writeSse(res, payload) {
 
 // ——— Health endpoint —————————————————————————————————————————————————
 
+// [S4] — upstream URL only included when logLevel === 'debug'
 function handleHealth(res) {
-  sendJson(res, 200, {
+  const health = {
     status: 'ok',
     gateway: 'screenpipe-gateway',
     version: '0.1.0',
-    upstream: UPSTREAM_BASE,
     models: Object.keys(MODELS).length,
     uptime: Math.floor(process.uptime()),
-  })
+  }
+  if (LOG_LEVEL === 'debug') {
+    health.upstream = UPSTREAM_BASE
+  }
+  sendJson(res, 200, health)
 }
 
 // ——— Server ——————————————————————————————————————————————————————————
@@ -451,20 +480,7 @@ function handleHealth(res) {
 const server = createServer(async (req, res) => {
   const url = req.url?.split('?')[0] || '/'
 
-  // CORS preflight
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'access-control-allow-origin': '*',
-      'access-control-allow-methods': 'GET, POST, OPTIONS',
-      'access-control-allow-headers': 'content-type, authorization',
-      'access-control-max-age': '86400',
-    })
-    res.end()
-    return
-  }
-
-  // CORS header on all responses
-  res.setHeader('access-control-allow-origin', '*')
+  // [S2] — CORS * removed: no OPTIONS preflight, no wildcard origin header
 
   try {
     // Health check
@@ -481,7 +497,17 @@ const server = createServer(async (req, res) => {
 
     // POST /v1/chat/completions
     if (req.method === 'POST' && url === '/v1/chat/completions') {
-      const bodyText = await readBody(req)
+      let bodyText
+      try {
+        bodyText = await readBody(req)
+      } catch (err) {
+        // [S3] — body size limit rejection
+        if (err && err.status === 413) {
+          sendError(res, 413, err.message)
+          return
+        }
+        throw err
+      }
       await forwardChatCompletion(req, res, bodyText)
       return
     }
