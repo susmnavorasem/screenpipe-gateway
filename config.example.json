@@ -1,0 +1,19 @@
+{
+  "port": 18080,
+  "upstream": {
+    "baseUrl": "https://screenpi.pe/api",
+    "authToken": "YOUR_SCREENPIPE_TOKEN_HERE",
+    "authHeader": "Authorization",
+    "authPrefix": "Bearer "
+  },
+  "models": {
+    "claude-opus-5": { "upstream": "anthropic/claude-opus-4-6-thinking", "displayName": "Claude Opus 5" },
+    "fable-5": { "upstream": "google/fable-5", "displayName": "Fable 5" },
+    "gpt-5.6-sol": { "upstream": "openai/gpt-5.6-sol", "displayName": "GPT 5.6 Sol" },
+    "gpt-5.6-terra": { "upstream": "openai/gpt-5.6-terra", "displayName": "GPT 5.6 Terra" },
+    "gpt-5.6-luna": { "upstream": "openai/gpt-5.6-luna", "displayName": "GPT 5.6 Luna" }
+  },
+  "requestTransform": "passthrough",
+  "timeout": 120000,
+  "logLevel": "info"
+}

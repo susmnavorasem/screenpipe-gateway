@@ -1,0 +1,15 @@
+{
+  "name": "screenpipe-gateway",
+  "version": "0.1.0",
+  "description": "Local OpenAI-compatible proxy gateway for ScreenPipe Cloud models",
+  "type": "module",
+  "main": "src/gateway.mjs",
+  "scripts": {
+    "start": "node src/gateway.mjs config.json",
+    "dev": "node --watch src/gateway.mjs config.json"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
